@@ -175,9 +175,11 @@ private fun DeepShotApp() {
                                     answer = ""
                                     status = "Подготавливаю фотографии…"
                                     val result = runCatching {
-                                        analyzePhotos(context, apiKey.trim(), photos, instruction, selectedMode) { stage ->
-                                            withContext(Dispatchers.Main) { status = stage }
-                                        }
+                                        analyzePhotos(
+                                            context, apiKey.trim(), photos, instruction, selectedMode,
+                                            onProgress = { stage -> withContext(Dispatchers.Main) { status = stage } },
+                                            onAnswer = { partial -> withContext(Dispatchers.Main) { answer = partial } }
+                                        )
                                     }
                                     result.onSuccess { response ->
                                         answer = response
@@ -186,7 +188,8 @@ private fun DeepShotApp() {
                                     }.onFailure { error ->
                                         val message = error.message ?: "Не удалось выполнить запрос."
                                         status = message
-                                        answer = "Не удалось получить ответ.\n\n$message"
+                                        answer = if (answer.isBlank()) "Не удалось получить ответ.\n\n$message"
+                                            else "$answer\n\n$message"
                                     }
                                     isLoading = false
                                 }
@@ -276,7 +279,8 @@ private suspend fun analyzePhotos(
     photos: List<Uri>,
     instruction: String,
     mode: String,
-    onProgress: suspend (String) -> Unit
+    onProgress: suspend (String) -> Unit,
+    onAnswer: suspend (String) -> Unit
 ): String = withContext(Dispatchers.IO) {
     // Используем заранее заданную модель: отдельный запрос /models только
     // добавлял задержку перед каждым анализом и не нужен для отправки фото.
@@ -310,37 +314,87 @@ private suspend fun analyzePhotos(
     val body = JSONObject()
         .put("model", selectedModel)
         .put("messages", messages)
-        .put("stream", false)
+        .put("stream", true)
         .put("thinking", JSONObject().put("type", "disabled"))
         .put("max_tokens", if (mode == "full") 900 else 300)
 
-    onProgress("Отправляю запрос в AIJuJu. Ожидаю ответ модели…")
-    val response = apiRequest(
+    onProgress("Отправляю фото в AIJuJu…")
+    val result = apiStreamRequest(
         url = "$API_BASE_URL/chat/completions",
         apiKey = apiKey,
-        method = "POST",
         body = body.toString(),
-        readTimeoutMs = 45000
-    )
-    val root = JSONObject(response)
-    val choices = root.optJSONArray("choices")
-    val message = choices?.optJSONObject(0)?.optJSONObject("message")
-    val content = message?.opt("content")
-    val result = when (content) {
-        is String -> content
-        is JSONArray -> buildString {
-            for (i in 0 until content.length()) {
-                val item = content.optJSONObject(i) ?: continue
-                if (item.optString("type") == "text") append(item.optString("text"))
+        onChunk = { partial -> onAnswer(partial) }
+    ).trim()
+    if (result.isBlank()) throw IllegalStateException("Модель завершила запрос, но не прислала текстовый ответ. Проверь доступность vision-модели для своего API-ключа.")
+    result
+}
+
+private suspend fun apiStreamRequest(
+    url: String, apiKey: String, body: String, onChunk: suspend (String) -> Unit
+): String = withContext(Dispatchers.IO) {
+    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 15000
+        readTimeout = 45000
+        doOutput = true
+        setRequestProperty("Authorization", "Bearer $apiKey")
+        setRequestProperty("Accept", "text/event-stream")
+        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+    }
+    try {
+        connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val code = connection.responseCode
+        if (code !in 200..299) {
+            val errorText = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val detail = runCatching {
+                val json = JSONObject(errorText)
+                json.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("message").takeIf { it.isNotBlank() }
+                    ?: errorText.take(500)
+            }.getOrDefault(errorText.take(500))
+            val hint = when (code) {
+                401 -> "API-ключ отклонён (HTTP 401). Проверь ключ в настройках."
+                403 -> "AIJuJu запретил запрос (HTTP 403). Для ключа может быть недоступна выбранная модель."
+                404 -> "AI-маршрут или модель не найдены (HTTP 404)."
+                429 -> "Превышен лимит запросов или закончилась квота (HTTP 429)."
+                else -> "Ошибка AIJuJu: HTTP $code."
+            }
+            throw IllegalStateException("$hint\nОтвет сервера: $detail")
+        }
+        val output = StringBuilder()
+        var receivedSse = false
+        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (!line.startsWith("data:")) continue
+                receivedSse = true
+                val payload = line.removePrefix("data:").trim()
+                if (payload.isEmpty() || payload == "[DONE]") continue
+                val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.opt("content")
+                val part = when (delta) {
+                    is String -> delta
+                    is JSONArray -> buildString {
+                        for (i in 0 until delta.length()) {
+                            val item = delta.optJSONObject(i) ?: continue
+                            if (item.optString("type") == "text") append(item.optString("text"))
+                        }
+                    }
+                    else -> ""
+                }
+                if (part.isNotEmpty()) {
+                    output.append(part)
+                    onChunk(output.toString())
+                }
             }
         }
-        else -> ""
-    }.trim()
-    if (result.isBlank()) {
-        val finishReason = choices?.optJSONObject(0)?.optString("finish_reason").orEmpty()
-        throw IllegalStateException("Модель вернула пустой ответ${if (finishReason.isNotBlank()) " (причина: $finishReason)" else ""}. Проверь, поддерживает ли выбранная модель анализ изображений.")
+        if (!receivedSse) throw IllegalStateException("AIJuJu не вернул потоковый ответ. Этот API-маршрут не подтвердил поддержку stream.")
+        output.toString()
+    } catch (error: SocketTimeoutException) {
+        throw IllegalStateException("AIJuJu не присылал новые данные 45 секунд. Уже полученный текст сохранён.", error)
+    } finally {
+        connection.disconnect()
     }
-    result
 }
 
 private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 45000): String {
