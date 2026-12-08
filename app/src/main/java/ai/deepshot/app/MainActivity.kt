@@ -297,9 +297,11 @@ private suspend fun analyzePhotos(
     val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
     photos.forEachIndexed { index, uri ->
         val data = imageAsDataUrl(context, uri)
-        parts.put(JSONObject()
-            .put("type", "image_url")
-            .put("image_url", JSONObject().put("url", data).put("detail", "low"))))
+        parts.put(
+            JSONObject()
+                .put("type", "image_url")
+                .put("image_url", JSONObject().put("url", data).put("detail", "low"))
+        )
         onProgress("Подготовлено фото ${index + 1} из ${photos.size}.")
     }
 
