@@ -43,6 +43,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 
 private val Graphite = Color(0xFF17191C)
@@ -303,7 +304,8 @@ private suspend fun analyzePhotos(
         url = "$API_BASE_URL/chat/completions",
         apiKey = apiKey,
         method = "POST",
-        body = body.toString()
+        body = body.toString(),
+        readTimeoutMs = 240000
     )
     val root = JSONObject(response)
     val choices = root.optJSONArray("choices")
@@ -314,18 +316,18 @@ private suspend fun analyzePhotos(
 }
 
 private fun fetchModelIds(apiKey: String): List<String> {
-    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET")
+    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 60000)
     val data = JSONObject(response).optJSONArray("data") ?: return emptyList()
     return (0 until data.length()).mapNotNull { index ->
         data.optJSONObject(index)?.optString("id")?.takeIf { it.isNotBlank() }
     }
 }
 
-private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null): String {
+private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 240000): String {
     val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = method
-        connectTimeout = 20000
-        readTimeout = 90000
+        connectTimeout = 45000
+        readTimeout = readTimeoutMs
         setRequestProperty("Authorization", "Bearer $apiKey")
         setRequestProperty("Accept", "application/json")
         if (body != null) {
@@ -356,6 +358,8 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
             throw IllegalStateException("$hint\nОтвет сервера: $detail")
         }
         return responseText
+    } catch (error: SocketTimeoutException) {
+        throw IllegalStateException("Сервер AIJuJu не ответил вовремя. Ожидание увеличено до 4 минут. Попробуй отправить меньше фотографий или повторить позже.", error)
     } finally {
         connection.disconnect()
     }
@@ -364,14 +368,14 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
 private fun imageAsDataUrl(context: Context, uri: Uri): String {
     val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
         ?: throw IllegalStateException("Не удалось открыть одно из выбранных фото.")
-    val maxSide = 1600
+    val maxSide = 1280
     val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
     val bitmap = if (scale < 1f) {
         Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1),
             (source.height * scale).toInt().coerceAtLeast(1), true)
     } else source
     val output = ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, 82, output)
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 72, output)
     if (bitmap !== source) bitmap.recycle()
     source.recycle()
     return "data:image/jpeg;base64," + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
