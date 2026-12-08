@@ -2,14 +2,17 @@ package ai.deepshot.app
 
 import android.app.NotificationChannel
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -23,16 +26,24 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.platform.LocalContext
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 private val Graphite = Color(0xFF17191C)
 private val Panel = Color(0xFF24282D)
@@ -40,6 +51,9 @@ private val Amber = Color(0xFFFFB52E)
 private val Orange = Color(0xFFFF7A24)
 private val SoftWhite = Color(0xFFF4F4F2)
 private val Muted = Color(0xFFA8ADB4)
+
+private const val API_BASE_URL = "https://api.aijuju.rest/v1"
+private const val PREFERRED_MODEL = "deepseek-v4.1-flash-1017"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,17 +67,20 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DeepShotApp() {
-    var photos by remember { mutableStateOf<List<android.net.Uri>>(emptyList()) }
+    var photos by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var instruction by remember { mutableStateOf("") }
     var selectedMode by remember { mutableStateOf("short") }
     var showSettings by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var apiKey by remember {
         mutableStateOf(runCatching { securePreferences(context).getString("api_key", "").orEmpty() }.getOrDefault(""))
     }
     var keyVisible by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Добавь фотографии, чтобы начать") }
+    var answer by remember { mutableStateOf("") }
     var history by remember { mutableStateOf(listOf<String>()) }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -147,17 +164,46 @@ private fun DeepShotApp() {
                     )
                     Button(
                         onClick = {
-                            status = when {
-                                photos.isEmpty() -> "Сначала добавь хотя бы одну фотографию."
-                                apiKey.isBlank() -> "Добавь API-ключ в настройках."
-                                else -> "API-ключ сохранён. Подключение анализа будет доступно после настройки API провайдера."
+                            if (photos.isEmpty()) {
+                                status = "Сначала добавь хотя бы одну фотографию."
+                            } else if (apiKey.isBlank()) {
+                                status = "Добавь API-ключ в настройках."
+                            } else {
+                                scope.launch {
+                                    isLoading = true
+                                    answer = ""
+                                    status = "Проверяю доступные модели и отправляю фотографии…"
+                                    val result = runCatching {
+                                        analyzePhotos(context, apiKey.trim(), photos, instruction, selectedMode)
+                                    }
+                                    result.onSuccess { response ->
+                                        answer = response
+                                        status = "Готово. Ответ получен."
+                                        history = (listOf(response) + history).take(30)
+                                    }.onFailure { error ->
+                                        status = error.message ?: "Не удалось выполнить запрос."
+                                    }
+                                    isLoading = false
+                                }
                             }
                         },
+                        enabled = !isLoading,
                         modifier = Modifier.fillMaxWidth().height(54.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Graphite),
                         shape = RoundedCornerShape(14.dp)
-                    ) { Text("Отправить на анализ", fontWeight = FontWeight.Bold) }
+                    ) {
+                        if (isLoading) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Graphite)
+                        else Text("Отправить на анализ", fontWeight = FontWeight.Bold)
+                    }
                     Text(status, color = Muted, style = MaterialTheme.typography.bodySmall)
+                    if (answer.isNotBlank()) {
+                        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("ОТВЕТ DEEPSHOT AI", color = Amber, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                                Text(answer, color = SoftWhite)
+                            }
+                        }
+                    }
                     Text("Не публикуй API-ключ в GitHub.", color = Muted, style = MaterialTheme.typography.labelSmall)
                 }
             }
@@ -168,7 +214,7 @@ private fun DeepShotApp() {
             title = { Text("Настройки API", color = SoftWhite) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Для подключения достаточно одного ключа. Остальные параметры приложение задаёт самостоятельно.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    Text("Вставь API-ключ. Адрес сервера и выбор модели приложение настроит автоматически.", color = Muted, style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it.trim() },
@@ -205,6 +251,132 @@ private fun DeepShotApp() {
     }
 }
 
+private suspend fun analyzePhotos(
+    context: Context,
+    apiKey: String,
+    photos: List<Uri>,
+    instruction: String,
+    mode: String
+): String = withContext(Dispatchers.IO) {
+    val modelIds = fetchModelIds(apiKey)
+    val exactModel = modelIds.firstOrNull { it.equals(PREFERRED_MODEL, ignoreCase = true) }
+    val selectedModel = exactModel ?: modelIds.firstOrNull {
+        it.contains("deepseek", ignoreCase = true) && it.contains("flash", ignoreCase = true)
+    }
+
+    if (selectedModel == null) {
+        val deepSeekModels = modelIds.filter { it.contains("deepseek", ignoreCase = true) }
+        val available = if (deepSeekModels.isEmpty()) modelIds.take(35) else deepSeekModels
+        throw IllegalStateException(
+            "Сервер не вернул модель $PREFERRED_MODEL. Доступные ID: " +
+                (available.joinToString(", ").ifBlank { "список моделей пуст" }) +
+                ". Проверь доступ модели в кабинете продавца FunPay."
+        )
+    }
+
+    val prompt = buildString {
+        append(if (mode == "full") {
+            "Реши задания на изображениях подробно, пошагово. Объясни ход решения и выдели итоговый ответ."
+        } else {
+            "Дай краткие и точные ответы на задания на изображениях."
+        })
+        append(" Отвечай на русском языке, если пользователь явно не попросил другой язык.")
+        if (instruction.isNotBlank()) append("\nДополнительная инструкция пользователя: ").append(instruction)
+    }
+
+    val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
+    photos.forEach { uri ->
+        val data = imageAsDataUrl(context, uri)
+        parts.put(JSONObject()
+            .put("type", "image_url")
+            .put("image_url", JSONObject().put("url", data)))
+    }
+
+    val messages = JSONArray()
+        .put(JSONObject().put("role", "user").put("content", parts))
+    val body = JSONObject()
+        .put("model", selectedModel)
+        .put("messages", messages)
+        .put("stream", false)
+
+    val response = apiRequest(
+        url = "$API_BASE_URL/chat/completions",
+        apiKey = apiKey,
+        method = "POST",
+        body = body.toString()
+    )
+    val root = JSONObject(response)
+    val choices = root.optJSONArray("choices")
+    val message = choices?.optJSONObject(0)?.optJSONObject("message")
+    val result = message?.optString("content").orEmpty()
+    if (result.isBlank()) throw IllegalStateException("Сервер ответил, но не вернул текст ответа.")
+    result
+}
+
+private fun fetchModelIds(apiKey: String): List<String> {
+    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET")
+    val data = JSONObject(response).optJSONArray("data") ?: return emptyList()
+    return (0 until data.length()).mapNotNull { index ->
+        data.optJSONObject(index)?.optString("id")?.takeIf { it.isNotBlank() }
+    }
+}
+
+private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null): String {
+    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = method
+        connectTimeout = 20000
+        readTimeout = 90000
+        setRequestProperty("Authorization", "Bearer $apiKey")
+        setRequestProperty("Accept", "application/json")
+        if (body != null) {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+    }
+    try {
+        if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (code !in 200..299) {
+            val detail = runCatching {
+                val json = JSONObject(responseText)
+                json.optJSONObject("error")?.optString("message")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: json.optString("message").takeIf { it.isNotBlank() }
+                    ?: responseText.take(500)
+            }.getOrDefault(responseText.take(500))
+            val hint = when (code) {
+                401 -> "Ключ отклонён сервером (HTTP 401). Проверь API-ключ."
+                403 -> "Сервер запретил запрос (HTTP 403). Модель может быть не включена для ключа или недоступна на аккаунте."
+                404 -> "API-маршрут или модель не найдены (HTTP 404)."
+                429 -> "Превышен лимит запросов или квота (HTTP 429)."
+                else -> "Ошибка API: HTTP $code."
+            }
+            throw IllegalStateException("$hint\nОтвет сервера: $detail")
+        }
+        return responseText
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun imageAsDataUrl(context: Context, uri: Uri): String {
+    val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+        ?: throw IllegalStateException("Не удалось открыть одно из выбранных фото.")
+    val maxSide = 1600
+    val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
+    val bitmap = if (scale < 1f) {
+        Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1),
+            (source.height * scale).toInt().coerceAtLeast(1), true)
+    } else source
+    val output = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 82, output)
+    if (bitmap !== source) bitmap.recycle()
+    source.recycle()
+    return "data:image/jpeg;base64," + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+}
+
 @Composable
 private fun SectionTitle(value: String) {
     Text(value, color = SoftWhite, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium)
@@ -220,7 +392,6 @@ private fun RowScope.ModeButton(label: String, value: String, selected: String, 
         shape = RoundedCornerShape(12.dp)
     ) { Text(label, fontWeight = FontWeight.SemiBold) }
 }
-
 
 private fun securePreferences(context: Context) =
     EncryptedSharedPreferences.create(
