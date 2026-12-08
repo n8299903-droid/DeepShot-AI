@@ -1,6 +1,7 @@
 package ai.deepshot.app
 
 import android.app.NotificationChannel
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,8 +19,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.platform.LocalContext
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -50,9 +58,11 @@ private fun DeepShotApp() {
     var selectedMode by remember { mutableStateOf("short") }
     var showSettings by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
-    var apiBase by remember { mutableStateOf("") }
-    var modelId by remember { mutableStateOf("") }
-    var apiKey by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    var apiKey by remember {
+        mutableStateOf(runCatching { securePreferences(context).getString("api_key", "").orEmpty() }.getOrDefault(""))
+    }
+    var keyVisible by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Добавь фотографии, чтобы начать") }
     var history by remember { mutableStateOf(listOf<String>()) }
 
@@ -140,8 +150,7 @@ private fun DeepShotApp() {
                             status = when {
                                 photos.isEmpty() -> "Сначала добавь хотя бы одну фотографию."
                                 apiKey.isBlank() -> "Добавь API-ключ в настройках."
-                                modelId.isBlank() || apiBase.isBlank() -> "Укажи адрес API и ID модели в настройках."
-                                else -> "Параметры заполнены. Для реального анализа требуется подтвердить формат API твоей модели."
+                                else -> "API-ключ сохранён. Подключение анализа будет доступно после настройки API провайдера."
                             }
                         },
                         modifier = Modifier.fillMaxWidth().height(54.dp),
@@ -158,14 +167,40 @@ private fun DeepShotApp() {
             containerColor = Panel,
             title = { Text("Настройки API", color = SoftWhite) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(apiBase, { apiBase = it }, label = { Text("API Base URL") }, singleLine = true)
-                    OutlinedTextField(modelId, { modelId = it }, label = { Text("ID модели") }, singleLine = true)
-                    OutlinedTextField(apiKey, { apiKey = it }, label = { Text("API-ключ") }, singleLine = true)
-                    Text("Поля пока работают в текущем сеансе. Защищённое хранение и API-проверка будут добавлены после получения документации провайдера.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Для подключения достаточно одного ключа. Остальные параметры приложение задаёт самостоятельно.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it.trim() },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("API-ключ") },
+                        placeholder = { Text("Вставь API-ключ") },
+                        singleLine = true,
+                        visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { keyVisible = !keyVisible }) {
+                                Icon(if (keyVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (keyVisible) "Скрыть ключ" else "Показать ключ",
+                                    tint = Muted)
+                            }
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Amber, unfocusedBorderColor = Muted,
+                            focusedTextColor = SoftWhite, unfocusedTextColor = SoftWhite,
+                            cursorColor = Amber
+                        )
+                    )
+                    Text("Ключ хранится в зашифрованном виде на этом устройстве и не добавляется в GitHub.", color = Muted, style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = { showSettings = false; status = "Параметры введены в текущем сеансе." }) { Text("Готово", color = Amber) } }
+            confirmButton = {
+                TextButton(onClick = {
+                    runCatching { securePreferences(context).edit().putString("api_key", apiKey.trim()).apply() }
+                        .onSuccess { status = if (apiKey.isBlank()) "API-ключ удалён." else "API-ключ сохранён на устройстве." }
+                        .onFailure { status = "Не удалось безопасно сохранить ключ. Попробуй ещё раз." }
+                    showSettings = false
+                }) { Text("Сохранить", color = Amber) }
+            }
         )
     }
 }
@@ -185,3 +220,13 @@ private fun RowScope.ModeButton(label: String, value: String, selected: String, 
         shape = RoundedCornerShape(12.dp)
     ) { Text(label, fontWeight = FontWeight.SemiBold) }
 }
+
+
+private fun securePreferences(context: Context) =
+    EncryptedSharedPreferences.create(
+        context,
+        "deepshot_secure_settings",
+        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
