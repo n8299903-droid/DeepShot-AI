@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -175,7 +176,7 @@ private fun SectionTitle(value: String) {
 }
 
 @Composable
-private fun ModeButton(label: String, value: String, selected: String, onSelect: (String) -> Unit) {
+private fun RowScope.ModeButton(label: String, value: String, selected: String, onSelect: (String) -> Unit) {
     val active = selected == value
     Button(
         onClick = { onSelect(value) },
