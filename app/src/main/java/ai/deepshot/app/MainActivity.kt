@@ -362,10 +362,12 @@ private suspend fun apiStreamRequest(
             throw IllegalStateException("$hint\nОтвет сервера: $detail")
         }
         val output = StringBuilder()
+        val rawResponse = StringBuilder()
         var receivedSse = false
         connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
             while (true) {
                 val line = reader.readLine() ?: break
+                rawResponse.append(line).append('\n')
                 if (!line.startsWith("data:")) continue
                 receivedSse = true
                 val payload = line.removePrefix("data:").trim()
@@ -388,7 +390,23 @@ private suspend fun apiStreamRequest(
                 }
             }
         }
-        if (!receivedSse) throw IllegalStateException("AIJuJu не вернул потоковый ответ. Этот API-маршрут не подтвердил поддержку stream.")
+        if (!receivedSse) {
+            val root = runCatching { JSONObject(rawResponse.toString()) }.getOrNull()
+                ?: throw IllegalStateException("AIJuJu вернул ответ в неизвестном формате.")
+            val content = root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content")
+            val plain = when (content) {
+                is String -> content
+                is JSONArray -> buildString {
+                    for (i in 0 until content.length()) {
+                        val item = content.optJSONObject(i) ?: continue
+                        if (item.optString("type") == "text") append(item.optString("text"))
+                    }
+                }
+                else -> ""
+            }.trim()
+            if (plain.isNotEmpty()) onChunk(plain)
+            return@withContext plain
+        }
         output.toString()
     } catch (error: SocketTimeoutException) {
         throw IllegalStateException("AIJuJu не присылал новые данные 45 секунд. Уже полученный текст сохранён.", error)
