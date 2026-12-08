@@ -54,7 +54,7 @@ private val SoftWhite = Color(0xFFF4F4F2)
 private val Muted = Color(0xFFA8ADB4)
 
 private const val API_BASE_URL = "https://api.aijuju.rest/v1"
-private const val PREFERRED_MODEL = "deepseek-v4.1-flash-1017"
+private const val PREFERRED_MODEL = "deepseek-flash"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -299,7 +299,7 @@ private suspend fun analyzePhotos(
         val data = imageAsDataUrl(context, uri)
         parts.put(JSONObject()
             .put("type", "image_url")
-            .put("image_url", JSONObject().put("url", data)))
+            .put("image_url", JSONObject().put("url", data).put("detail", "low"))))
         onProgress("Подготовлено фото ${index + 1} из ${photos.size}.")
     }
 
@@ -309,7 +309,8 @@ private suspend fun analyzePhotos(
         .put("model", selectedModel)
         .put("messages", messages)
         .put("stream", false)
-        .put("max_tokens", if (mode == "full") 1100 else 400)
+        .put("thinking", JSONObject().put("type", "disabled"))
+        .put("max_tokens", if (mode == "full") 900 else 300)
 
     onProgress("Отправляю запрос в AIJuJu. Ожидаю ответ модели…")
     val response = apiRequest(
