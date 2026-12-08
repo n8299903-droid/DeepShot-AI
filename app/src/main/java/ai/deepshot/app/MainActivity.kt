@@ -184,7 +184,9 @@ private fun DeepShotApp() {
                                         status = "Готово. Ответ получен."
                                         history = (listOf(response) + history).take(30)
                                     }.onFailure { error ->
-                                        status = error.message ?: "Не удалось выполнить запрос."
+                                        val message = error.message ?: "Не удалось выполнить запрос."
+                                        status = message
+                                        answer = "Не удалось получить ответ.\n\n$message"
                                     }
                                     isLoading = false
                                 }
