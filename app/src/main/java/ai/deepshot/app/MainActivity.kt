@@ -278,14 +278,10 @@ private suspend fun analyzePhotos(
     mode: String,
     onProgress: suspend (String) -> Unit
 ): String = withContext(Dispatchers.IO) {
-    onProgress("Проверяю модель и подготавливаю запрос…")
-    // /models может быть медленным или недоступным у посредника. При сбое
-    // не блокируем анализ и пробуем заявленную модель напрямую.
-    val modelIds = runCatching { fetchModelIdsCached(context, apiKey) }.getOrDefault(emptyList())
-    val exactModel = modelIds.firstOrNull { it.equals(PREFERRED_MODEL, ignoreCase = true) }
-    val selectedModel = exactModel ?: modelIds.firstOrNull {
-        it.contains("deepseek", ignoreCase = true) && it.contains("flash", ignoreCase = true)
-    } ?: PREFERRED_MODEL
+    // Используем заранее заданную модель: отдельный запрос /models только
+    // добавлял задержку перед каждым анализом и не нужен для отправки фото.
+    onProgress("Подготавливаю запрос…")
+    val selectedModel = PREFERRED_MODEL
 
     val prompt = buildString {
         append(if (mode == "full") {
@@ -321,7 +317,7 @@ private suspend fun analyzePhotos(
         apiKey = apiKey,
         method = "POST",
         body = body.toString(),
-        readTimeoutMs = 90000
+        readTimeoutMs = 45000
     )
     val root = JSONObject(response)
     val choices = root.optJSONArray("choices")
@@ -344,31 +340,10 @@ private suspend fun analyzePhotos(
     result
 }
 
-private fun fetchModelIdsCached(context: Context, apiKey: String): List<String> {
-    val cache = context.getSharedPreferences("deepshot_model_cache", Context.MODE_PRIVATE)
-    val cachedAt = cache.getLong("cached_at", 0L)
-    val cachedIds = cache.getString("model_ids", "").orEmpty()
-    val now = System.currentTimeMillis()
-    if (cachedIds.isNotBlank() && now - cachedAt < 15 * 60 * 1000L) {
-        return cachedIds.split("\\n").filter { it.isNotBlank() }
-    }
-
-    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 12000)
-    val data = JSONObject(response).optJSONArray("data") ?: return emptyList()
-    val ids = (0 until data.length()).mapNotNull { index ->
-        data.optJSONObject(index)?.optString("id")?.takeIf { it.isNotBlank() }
-    }
-    if (ids.isNotEmpty()) {
-        cache.edit().putString("model_ids", ids.joinToString("\\n"))
-            .putLong("cached_at", now).apply()
-    }
-    return ids
-}
-
-private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 90000): String {
+private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 45000): String {
     val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = method
-        connectTimeout = 15000
+        connectTimeout = 10000
         readTimeout = readTimeoutMs
         setRequestProperty("Authorization", "Bearer $apiKey")
         setRequestProperty("Accept", "application/json")
@@ -401,7 +376,7 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
         }
         return responseText
     } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("AIJuJu не ответил за отведённое время. Сервер или выбранная модель не успели обработать запрос. Попробуй одно фото или проверь доступность модели у продавца.", error)
+        throw IllegalStateException("AIJuJu не ответил за 45 секунд. Запрос остановлен, чтобы приложение не зависало бесконечно. Попробуй отправить одно фото меньшего размера или повторить позже.", error)
     } finally {
         connection.disconnect()
     }
