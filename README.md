@@ -11,11 +11,13 @@ Android-first photo analysis app.
 - One API-key field in Settings
 - API key stored with AndroidX EncryptedSharedPreferences
 - AIJuJu OpenAI-compatible API integration at `https://api.aijuju.rest/v1`
-- Model discovery through `GET /v1/models`
+- Direct model selection (no extra `/models` request before analysis)
 - Non-streaming image analysis through `POST /v1/chat/completions`
+- Visible answer panel and explicit API/timeout error messages
+- 45-second response timeout to prevent indefinite waiting
 
 ## API configuration
-The API base URL is configured internally and is not shown in Settings. The user only enters their own API key. The app first requests the account's model list and selects the preferred DeepSeek Flash model using the exact ID returned by the API. If the requested model is not listed, the app reports the available DeepSeek IDs instead of silently inventing a model name.
+The API base URL is configured internally and is not shown in Settings. The user only enters their own API key. The app uses the configured DeepSeek Flash model ID directly, avoiding a separate model-list request before every photo analysis. The API key is the only setting the user needs to enter.
 
 Never commit API keys, include them in build configuration, or paste them into GitHub issues.
 
