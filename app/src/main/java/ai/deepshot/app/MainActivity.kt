@@ -80,6 +80,8 @@ private fun DeepShotApp() {
         mutableStateOf(runCatching { securePreferences(context).getString("api_key", "").orEmpty() }.getOrDefault(""))
     }
     var keyVisible by remember { mutableStateOf(false) }
+    var isCheckingApi by remember { mutableStateOf(false) }
+    var apiCheckResult by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Добавь фотографии, чтобы начать") }
     var answer by remember { mutableStateOf("") }
     var history by remember { mutableStateOf(listOf<String>()) }
@@ -259,6 +261,49 @@ private fun DeepShotApp() {
                         )
                     )
                     Text("Ключ хранится в зашифрованном виде на этом устройстве и не добавляется в GitHub.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(
+                        onClick = {
+                            if (apiKey.isBlank()) {
+                                apiCheckResult = "Сначала вставь API-ключ."
+                            } else {
+                                scope.launch {
+                                    isCheckingApi = true
+                                    apiCheckResult = "Проверяю доступ к моделям AIJuJu…"
+                                    val result = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            val raw = apiRequest("$API_BASE_URL/models", apiKey.trim(), "GET", readTimeoutMs = 20000)
+                                            val models = JSONObject(raw).optJSONArray("data")
+                                                ?: throw IllegalStateException("Сервер ответил, но не вернул список моделей.")
+                                            val imageModels = mutableListOf<String>()
+                                            val allModels = mutableListOf<String>()
+                                            for (i in 0 until models.length()) {
+                                                val item = models.optJSONObject(i) ?: continue
+                                                val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                                                allModels += id
+                                                val modalities = item.optJSONArray("input_modalities")
+                                                val supportsImage = modalities != null && (0 until modalities.length()).any { modalities.optString(it) == "image" }
+                                                if (supportsImage) imageModels += id
+                                            }
+                                            if (imageModels.isNotEmpty()) {
+                                                securePreferences(context).edit().putString("vision_model", imageModels.first()).apply()
+                                                "Подключение работает. Найдена vision-модель: ${imageModels.first()}. Она выбрана автоматически."
+                                            } else {
+                                                "Ключ принят, но сервер не сообщил ни одной модели с поддержкой изображений. Доступные модели: ${allModels.take(8).joinToString()}"
+                                            }
+                                        }
+                                    }
+                                    apiCheckResult = result.getOrElse { it.message ?: "Не удалось проверить API." }
+                                    isCheckingApi = false
+                                }
+                            }
+                        },
+                        enabled = !isCheckingApi,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isCheckingApi) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        else Text("Проверить API и найти модель для фото")
+                    }
+                    if (apiCheckResult.isNotBlank()) Text(apiCheckResult, color = if (apiCheckResult.startsWith("Подключение работает")) Amber else Muted, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
@@ -285,7 +330,7 @@ private suspend fun analyzePhotos(
     // Используем заранее заданную модель: отдельный запрос /models только
     // добавлял задержку перед каждым анализом и не нужен для отправки фото.
     onProgress("Подготавливаю запрос…")
-    val selectedModel = PREFERRED_MODEL
+    val selectedModel = securePreferences(context).getString("vision_model", null) ?: PREFERRED_MODEL
 
     val prompt = buildString {
         append(if (mode == "full") {
@@ -318,7 +363,7 @@ private suspend fun analyzePhotos(
         .put("thinking", JSONObject().put("type", "disabled"))
         .put("max_tokens", if (mode == "full") 900 else 300)
 
-    onProgress("Отправляю фото в AIJuJu…")
+    onProgress("Отправляю фото в AIJuJu. Ожидаю начало ответа…")
     val result = apiStreamRequest(
         url = "$API_BASE_URL/chat/completions",
         apiKey = apiKey,
@@ -335,7 +380,7 @@ private suspend fun apiStreamRequest(
     val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         connectTimeout = 15000
-        readTimeout = 45000
+        readTimeout = 120000
         doOutput = true
         setRequestProperty("Authorization", "Bearer $apiKey")
         setRequestProperty("Accept", "text/event-stream")
@@ -409,7 +454,7 @@ private suspend fun apiStreamRequest(
         }
         output.toString()
     } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("AIJuJu не присылал новые данные 45 секунд. Уже полученный текст сохранён.", error)
+        throw IllegalStateException("AIJuJu не присылал новые данные 120 секунд. Уже полученный текст сохранён. Проверь доступность vision-модели кнопкой «Проверить API» в настройках.", error)
     } finally {
         connection.disconnect()
     }
