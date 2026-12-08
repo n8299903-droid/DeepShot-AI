@@ -298,7 +298,8 @@ private suspend fun analyzePhotos(
     val body = JSONObject()
         .put("model", selectedModel)
         .put("messages", messages)
-        .put("stream", false)\n        .put("max_tokens", if (mode == "full") 2200 else 900)
+        .put("stream", false)
+        .put("max_tokens", if (mode == "full") 2200 else 900)
 
     val response = apiRequest(
         url = "$API_BASE_URL/chat/completions",
