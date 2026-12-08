@@ -173,9 +173,11 @@ private fun DeepShotApp() {
                                 scope.launch {
                                     isLoading = true
                                     answer = ""
-                                    status = "Проверяю доступные модели и отправляю фотографии…"
+                                    status = "Подготавливаю фотографии…"
                                     val result = runCatching {
-                                        analyzePhotos(context, apiKey.trim(), photos, instruction, selectedMode)
+                                        analyzePhotos(context, apiKey.trim(), photos, instruction, selectedMode) { stage ->
+                                            withContext(Dispatchers.Main) { status = stage }
+                                        }
                                     }
                                     result.onSuccess { response ->
                                         answer = response
@@ -197,12 +199,26 @@ private fun DeepShotApp() {
                         else Text("Отправить на анализ", fontWeight = FontWeight.Bold)
                     }
                     Text(status, color = Muted, style = MaterialTheme.typography.bodySmall)
-                    if (answer.isNotBlank()) {
-                        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("ОТВЕТ DEEPSHOT AI", color = Amber, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                                Text(answer, color = SoftWhite)
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = Panel),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("ОТВЕТ DEEPSHOT AI", color = Amber, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            if (isLoading) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Amber)
+                                    Text(status, color = Muted)
+                                }
                             }
+                            Text(
+                                text = answer.ifBlank {
+                                    if (isLoading) "Запрос выполняется. Ответ появится здесь автоматически."
+                                    else "Здесь появится решение или ответ после анализа фотографии."
+                                },
+                                color = if (answer.isBlank()) Muted else SoftWhite
+                            )
                         }
                     }
                     Text("Не публикуй API-ключ в GitHub.", color = Muted, style = MaterialTheme.typography.labelSmall)
@@ -257,23 +273,17 @@ private suspend fun analyzePhotos(
     apiKey: String,
     photos: List<Uri>,
     instruction: String,
-    mode: String
+    mode: String,
+    onProgress: suspend (String) -> Unit
 ): String = withContext(Dispatchers.IO) {
-    val modelIds = fetchModelIdsCached(context, apiKey)
+    onProgress("Проверяю модель и подготавливаю запрос…")
+    // /models может быть медленным или недоступным у посредника. При сбое
+    // не блокируем анализ и пробуем заявленную модель напрямую.
+    val modelIds = runCatching { fetchModelIdsCached(context, apiKey) }.getOrDefault(emptyList())
     val exactModel = modelIds.firstOrNull { it.equals(PREFERRED_MODEL, ignoreCase = true) }
     val selectedModel = exactModel ?: modelIds.firstOrNull {
         it.contains("deepseek", ignoreCase = true) && it.contains("flash", ignoreCase = true)
-    }
-
-    if (selectedModel == null) {
-        val deepSeekModels = modelIds.filter { it.contains("deepseek", ignoreCase = true) }
-        val available = if (deepSeekModels.isEmpty()) modelIds.take(35) else deepSeekModels
-        throw IllegalStateException(
-            "Сервер не вернул модель $PREFERRED_MODEL. Доступные ID: " +
-                (available.joinToString(", ").ifBlank { "список моделей пуст" }) +
-                ". Проверь доступ модели в кабинете продавца FunPay."
-        )
-    }
+    } ?: PREFERRED_MODEL
 
     val prompt = buildString {
         append(if (mode == "full") {
@@ -285,12 +295,14 @@ private suspend fun analyzePhotos(
         if (instruction.isNotBlank()) append("\nДополнительная инструкция пользователя: ").append(instruction)
     }
 
+    onProgress("Сжимаю ${photos.size} фото…")
     val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
-    photos.forEach { uri ->
+    photos.forEachIndexed { index, uri ->
         val data = imageAsDataUrl(context, uri)
         parts.put(JSONObject()
             .put("type", "image_url")
             .put("image_url", JSONObject().put("url", data)))
+        onProgress("Подготовлено фото ${index + 1} из ${photos.size}.")
     }
 
     val messages = JSONArray()
@@ -299,20 +311,34 @@ private suspend fun analyzePhotos(
         .put("model", selectedModel)
         .put("messages", messages)
         .put("stream", false)
-        .put("max_tokens", if (mode == "full") 2200 else 900)
+        .put("max_tokens", if (mode == "full") 1100 else 400)
 
+    onProgress("Отправляю запрос в AIJuJu. Ожидаю ответ модели…")
     val response = apiRequest(
         url = "$API_BASE_URL/chat/completions",
         apiKey = apiKey,
         method = "POST",
         body = body.toString(),
-        readTimeoutMs = 240000
+        readTimeoutMs = 90000
     )
     val root = JSONObject(response)
     val choices = root.optJSONArray("choices")
     val message = choices?.optJSONObject(0)?.optJSONObject("message")
-    val result = message?.optString("content").orEmpty()
-    if (result.isBlank()) throw IllegalStateException("Сервер ответил, но не вернул текст ответа.")
+    val content = message?.opt("content")
+    val result = when (content) {
+        is String -> content
+        is JSONArray -> buildString {
+            for (i in 0 until content.length()) {
+                val item = content.optJSONObject(i) ?: continue
+                if (item.optString("type") == "text") append(item.optString("text"))
+            }
+        }
+        else -> ""
+    }.trim()
+    if (result.isBlank()) {
+        val finishReason = choices?.optJSONObject(0)?.optString("finish_reason").orEmpty()
+        throw IllegalStateException("Модель вернула пустой ответ${if (finishReason.isNotBlank()) " (причина: $finishReason)" else ""}. Проверь, поддерживает ли выбранная модель анализ изображений.")
+    }
     result
 }
 
@@ -325,7 +351,7 @@ private fun fetchModelIdsCached(context: Context, apiKey: String): List<String> 
         return cachedIds.split("\\n").filter { it.isNotBlank() }
     }
 
-    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 30000)
+    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 12000)
     val data = JSONObject(response).optJSONArray("data") ?: return emptyList()
     val ids = (0 until data.length()).mapNotNull { index ->
         data.optJSONObject(index)?.optString("id")?.takeIf { it.isNotBlank() }
@@ -337,10 +363,10 @@ private fun fetchModelIdsCached(context: Context, apiKey: String): List<String> 
     return ids
 }
 
-private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 240000): String {
+private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 90000): String {
     val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = method
-        connectTimeout = 45000
+        connectTimeout = 15000
         readTimeout = readTimeoutMs
         setRequestProperty("Authorization", "Bearer $apiKey")
         setRequestProperty("Accept", "application/json")
@@ -373,7 +399,7 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
         }
         return responseText
     } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("Сервер AIJuJu не ответил вовремя. Ожидание увеличено до 4 минут. Попробуй отправить меньше фотографий или повторить позже.", error)
+        throw IllegalStateException("AIJuJu не ответил за отведённое время. Сервер или выбранная модель не успели обработать запрос. Попробуй одно фото или проверь доступность модели у продавца.", error)
     } finally {
         connection.disconnect()
     }
@@ -382,14 +408,14 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
 private fun imageAsDataUrl(context: Context, uri: Uri): String {
     val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
         ?: throw IllegalStateException("Не удалось открыть одно из выбранных фото.")
-    val maxSide = 1024
+    val maxSide = 896
     val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
     val bitmap = if (scale < 1f) {
         Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1),
             (source.height * scale).toInt().coerceAtLeast(1), true)
     } else source
     val output = ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 58, output)
     if (bitmap !== source) bitmap.recycle()
     source.recycle()
     return "data:image/jpeg;base64," + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
