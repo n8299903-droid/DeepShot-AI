@@ -85,10 +85,10 @@ private fun DeepShotApp() {
     var history by remember { mutableStateOf(listOf<String>()) }
 
     val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
     ) { selected ->
-        photos = (photos + selected).distinct().take(20)
-        status = "Выбрано фотографий: ${photos.size}/20"
+        photos = (photos + selected).distinct().take(5)
+        status = if (selected.size + photos.size > 5) "Для одного запроса можно выбрать до 5 фото. Лишние не добавлены." else "Выбрано фотографий: ${photos.size}/5"
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -128,7 +128,7 @@ private fun DeepShotApp() {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text("Фотографии", color = SoftWhite, fontWeight = FontWeight.SemiBold)
-                                    Text("${photos.size} из 20", color = Muted, style = MaterialTheme.typography.bodySmall)
+                                    Text("${photos.size} из 5", color = Muted, style = MaterialTheme.typography.bodySmall)
                                 }
                                 FilledTonalButton(
                                     onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -259,7 +259,7 @@ private suspend fun analyzePhotos(
     instruction: String,
     mode: String
 ): String = withContext(Dispatchers.IO) {
-    val modelIds = fetchModelIds(apiKey)
+    val modelIds = fetchModelIdsCached(context, apiKey)
     val exactModel = modelIds.firstOrNull { it.equals(PREFERRED_MODEL, ignoreCase = true) }
     val selectedModel = exactModel ?: modelIds.firstOrNull {
         it.contains("deepseek", ignoreCase = true) && it.contains("flash", ignoreCase = true)
@@ -298,7 +298,7 @@ private suspend fun analyzePhotos(
     val body = JSONObject()
         .put("model", selectedModel)
         .put("messages", messages)
-        .put("stream", false)
+        .put("stream", false)\n        .put("max_tokens", if (mode == "full") 2200 else 900)
 
     val response = apiRequest(
         url = "$API_BASE_URL/chat/completions",
@@ -315,12 +315,25 @@ private suspend fun analyzePhotos(
     result
 }
 
-private fun fetchModelIds(apiKey: String): List<String> {
-    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 60000)
+private fun fetchModelIdsCached(context: Context, apiKey: String): List<String> {
+    val cache = context.getSharedPreferences("deepshot_model_cache", Context.MODE_PRIVATE)
+    val cachedAt = cache.getLong("cached_at", 0L)
+    val cachedIds = cache.getString("model_ids", "").orEmpty()
+    val now = System.currentTimeMillis()
+    if (cachedIds.isNotBlank() && now - cachedAt < 15 * 60 * 1000L) {
+        return cachedIds.split("\\n").filter { it.isNotBlank() }
+    }
+
+    val response = apiRequest("$API_BASE_URL/models", apiKey, "GET", readTimeoutMs = 30000)
     val data = JSONObject(response).optJSONArray("data") ?: return emptyList()
-    return (0 until data.length()).mapNotNull { index ->
+    val ids = (0 until data.length()).mapNotNull { index ->
         data.optJSONObject(index)?.optString("id")?.takeIf { it.isNotBlank() }
     }
+    if (ids.isNotEmpty()) {
+        cache.edit().putString("model_ids", ids.joinToString("\\n"))
+            .putLong("cached_at", now).apply()
+    }
+    return ids
 }
 
 private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 240000): String {
@@ -368,14 +381,14 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
 private fun imageAsDataUrl(context: Context, uri: Uri): String {
     val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
         ?: throw IllegalStateException("Не удалось открыть одно из выбранных фото.")
-    val maxSide = 1280
+    val maxSide = 1024
     val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
     val bitmap = if (scale < 1f) {
         Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1),
             (source.height * scale).toInt().coerceAtLeast(1), true)
     } else source
     val output = ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, 72, output)
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
     if (bitmap !== source) bitmap.recycle()
     source.recycle()
     return "data:image/jpeg;base64," + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
