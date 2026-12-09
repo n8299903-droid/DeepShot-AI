@@ -45,6 +45,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 
 private val Graphite = Color(0xFF17191C)
 private val Panel = Color(0xFF24282D)
@@ -378,6 +379,11 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
             throw IllegalStateException("$hint\nОтвет сервера: $detail")
         }
         return responseText
+    } catch (error: UnknownHostException) {
+        throw IllegalStateException(
+            "Не удаётся найти сервер api.deepseek.com (ошибка DNS). Запрос не дошёл до DeepSeek, API-ключ здесь ни при чём. Проверь интернет, отключи/переключи частный DNS в настройках Android (Настройки → Сеть и интернет → Частный DNS → Автоматически), попробуй другую сеть или VPN, затем повтори запрос.",
+            error
+        )
     } catch (error: SocketTimeoutException) {
         throw IllegalStateException("DeepSeek не ответил за 120 секунд. Проверь соединение и повтори запрос позже.", error)
     } finally {
