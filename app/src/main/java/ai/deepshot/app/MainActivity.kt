@@ -373,19 +373,21 @@ private val deepSeekHttpClient: OkHttpClient by lazy {
         )
         .build()
 
-    val automaticDns = Dns { hostname ->
-        try {
-            Dns.SYSTEM.lookup(hostname)
-        } catch (systemError: UnknownHostException) {
+    val automaticDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
             try {
-                cloudflareDns.lookup(hostname)
-            } catch (cloudflareError: Exception) {
+                return Dns.SYSTEM.lookup(hostname)
+            } catch (systemError: UnknownHostException) {
                 try {
-                    googleDns.lookup(hostname)
-                } catch (googleError: Exception) {
-                    systemError.addSuppressed(cloudflareError)
-                    systemError.addSuppressed(googleError)
-                    throw systemError
+                    return cloudflareDns.lookup(hostname)
+                } catch (cloudflareError: Exception) {
+                    try {
+                        return googleDns.lookup(hostname)
+                    } catch (googleError: Exception) {
+                        systemError.addSuppressed(cloudflareError)
+                        systemError.addSuppressed(googleError)
+                        throw systemError
+                    }
                 }
             }
         }
