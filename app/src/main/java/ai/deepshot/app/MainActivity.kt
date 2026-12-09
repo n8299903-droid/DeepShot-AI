@@ -334,22 +334,23 @@ private suspend fun analyzePhotos(
 
     val prompt = buildString {
         append(if (mode == "full") {
-            "Реши задания на изображениях подробно, пошагово. Объясни ход решения и выдели итоговый ответ."
+            "Внимательно изучи все прикреплённые фотографии и реши задания подробно, пошагово. Объясни ход решения и выдели итоговый ответ."
         } else {
-            "Дай краткие и точные ответы на задания на изображениях."
+            "Внимательно изучи все прикреплённые фотографии и дай краткие и точные ответы на задания."
         })
         append(" Отвечай на русском языке, если пользователь явно не попросил другой язык.")
+        append(" ВАЖНО ДЛЯ ЧТЕНИЯ ФОТО: не объявляй изображение нечитаемым только потому, что отдельные символы мелкие. Мысленно увеличь и внимательно рассмотри каждый участок, прочитай текст, формулы, варианты ответов и подписи. Если часть текста действительно неразборчива, укажи конкретно какую часть, но реши всё, что можно прочитать. Не выдумывай отсутствующие данные.")
         if (instruction.isNotBlank()) append("\nДополнительная инструкция пользователя: ").append(instruction)
     }
 
-    onProgress("Сжимаю ${photos.size} фото…")
+    onProgress("Готовлю фотографии в высоком качестве…")
     val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
     photos.forEachIndexed { index, uri ->
         val data = imageAsDataUrl(context, uri)
         parts.put(
             JSONObject()
                 .put("type", "image_url")
-                .put("image_url", JSONObject().put("url", data).put("detail", "low"))
+                .put("image_url", JSONObject().put("url", data).put("detail", "high"))
         )
         onProgress("Подготовлено фото ${index + 1} из ${photos.size}.")
     }
@@ -505,14 +506,14 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
 private fun imageAsDataUrl(context: Context, uri: Uri): String {
     val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
         ?: throw IllegalStateException("Не удалось открыть одно из выбранных фото.")
-    val maxSide = 896
+    val maxSide = 2048
     val scale = minOf(1f, maxSide.toFloat() / maxOf(source.width, source.height))
     val bitmap = if (scale < 1f) {
         Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1),
             (source.height * scale).toInt().coerceAtLeast(1), true)
     } else source
     val output = ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, 58, output)
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)
     if (bitmap !== source) bitmap.recycle()
     source.recycle()
     return "data:image/jpeg;base64," + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
