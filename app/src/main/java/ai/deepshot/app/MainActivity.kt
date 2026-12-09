@@ -53,8 +53,8 @@ private val Orange = Color(0xFFFF7A24)
 private val SoftWhite = Color(0xFFF4F4F2)
 private val Muted = Color(0xFFA8ADB4)
 
-private const val API_BASE_URL = "https://api.aijuju.rest/v1"
-private const val PREFERRED_MODEL = "deepseek-v4.1-flash-1017"
+private const val API_BASE_URL = "https://api.deepseek.com"
+private const val PREFERRED_MODEL = "deepseek-flash"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,17 +80,15 @@ private fun DeepShotApp() {
         mutableStateOf(runCatching { securePreferences(context).getString("api_key", "").orEmpty() }.getOrDefault(""))
     }
     var keyVisible by remember { mutableStateOf(false) }
-    var isCheckingApi by remember { mutableStateOf(false) }
-    var apiCheckResult by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Добавь фотографии, чтобы начать") }
     var answer by remember { mutableStateOf("") }
     var history by remember { mutableStateOf(listOf<String>()) }
 
     val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
     ) { selected ->
-        photos = (photos + selected).distinct().take(5)
-        status = if (selected.size + photos.size > 5) "Для одного запроса можно выбрать до 5 фото. Лишние не добавлены." else "Выбрано фотографий: ${photos.size}/5"
+        photos = (photos + selected).distinct().take(20)
+        status = if (selected.size + photos.size > 20) "Для одного запроса можно выбрать до 20 фото. Лишние не добавлены." else "Выбрано фотографий: ${photos.size}/20"
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -130,7 +128,7 @@ private fun DeepShotApp() {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text("Фотографии", color = SoftWhite, fontWeight = FontWeight.SemiBold)
-                                    Text("${photos.size} из 5", color = Muted, style = MaterialTheme.typography.bodySmall)
+                                    Text("${photos.size} из 20", color = Muted, style = MaterialTheme.typography.bodySmall)
                                 }
                                 FilledTonalButton(
                                     onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -261,49 +259,6 @@ private fun DeepShotApp() {
                         )
                     )
                     Text("Ключ хранится в зашифрованном виде на этом устройстве и не добавляется в GitHub.", color = Muted, style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(
-                        onClick = {
-                            if (apiKey.isBlank()) {
-                                apiCheckResult = "Сначала вставь API-ключ."
-                            } else {
-                                scope.launch {
-                                    isCheckingApi = true
-                                    apiCheckResult = "Проверяю доступ к моделям AIJuJu…"
-                                    val result = runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            val raw = apiRequest("$API_BASE_URL/models", apiKey.trim(), "GET", readTimeoutMs = 20000)
-                                            val models = JSONObject(raw).optJSONArray("data")
-                                                ?: throw IllegalStateException("Сервер ответил, но не вернул список моделей.")
-                                            val imageModels = mutableListOf<String>()
-                                            val allModels = mutableListOf<String>()
-                                            for (i in 0 until models.length()) {
-                                                val item = models.optJSONObject(i) ?: continue
-                                                val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
-                                                allModels += id
-                                                val modalities = item.optJSONArray("input_modalities")
-                                                val supportsImage = modalities != null && (0 until modalities.length()).any { modalities.optString(it) == "image" }
-                                                if (supportsImage) imageModels += id
-                                            }
-                                            if (imageModels.isNotEmpty()) {
-                                                securePreferences(context).edit().putString("vision_model", imageModels.first()).apply()
-                                                "Подключение работает. Найдена vision-модель: ${imageModels.first()}. Она выбрана автоматически."
-                                            } else {
-                                                "Ключ принят, но сервер не сообщил ни одной модели с поддержкой изображений. Доступные модели: ${allModels.take(8).joinToString()}"
-                                            }
-                                        }
-                                    }
-                                    apiCheckResult = result.getOrElse { it.message ?: "Не удалось проверить API." }
-                                    isCheckingApi = false
-                                }
-                            }
-                        },
-                        enabled = !isCheckingApi,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (isCheckingApi) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        else Text("Проверить API и найти модель для фото")
-                    }
-                    if (apiCheckResult.isNotBlank()) Text(apiCheckResult, color = if (apiCheckResult.startsWith("Подключение работает")) Amber else Muted, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
@@ -327,11 +282,7 @@ private suspend fun analyzePhotos(
     onProgress: suspend (String) -> Unit,
     onAnswer: suspend (String) -> Unit
 ): String = withContext(Dispatchers.IO) {
-    // Используем заранее заданную модель: отдельный запрос /models только
-    // добавлял задержку перед каждым анализом и не нужен для отправки фото.
     onProgress("Подготавливаю запрос…")
-    val selectedModel = securePreferences(context).getString("vision_model", null) ?: PREFERRED_MODEL
-
     val prompt = buildString {
         append(if (mode == "full") {
             "Внимательно изучи все прикреплённые фотографии и реши задания подробно, пошагово. Объясни ход решения и выдели итоговый ответ."
@@ -339,18 +290,18 @@ private suspend fun analyzePhotos(
             "Внимательно изучи все прикреплённые фотографии и дай краткие и точные ответы на задания."
         })
         append(" Отвечай на русском языке, если пользователь явно не попросил другой язык.")
-        append(" ВАЖНО ДЛЯ ЧТЕНИЯ ФОТО: не объявляй изображение нечитаемым только потому, что отдельные символы мелкие. Мысленно увеличь и внимательно рассмотри каждый участок, прочитай текст, формулы, варианты ответов и подписи. Если часть текста действительно неразборчива, укажи конкретно какую часть, но реши всё, что можно прочитать. Не выдумывай отсутствующие данные.")
+        append(" Не объявляй изображение нечитаемым без внимательного анализа. Рассмотри каждый участок, прочитай текст, формулы, варианты ответов и подписи. Если часть действительно неразборчива, назови конкретно её, но реши всё остальное. Не выдумывай данные.")
         if (instruction.isNotBlank()) append("\nДополнительная инструкция пользователя: ").append(instruction)
     }
 
-    onProgress("Готовлю фотографии в высоком качестве…")
+    onProgress("Готовлю фотографии…")
     val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
     photos.forEachIndexed { index, uri ->
         val data = imageAsDataUrl(context, uri)
         parts.put(
             JSONObject()
                 .put("type", "image_url")
-                .put("image_url", JSONObject().put("url", data).put("detail", "high"))
+                .put("image_url", JSONObject().put("url", data).put("detail", "auto"))
         )
         onProgress("Подготовлено фото ${index + 1} из ${photos.size}.")
     }
@@ -358,107 +309,34 @@ private suspend fun analyzePhotos(
     val messages = JSONArray()
         .put(JSONObject().put("role", "user").put("content", parts))
     val body = JSONObject()
-        .put("model", selectedModel)
+        .put("model", "deepseek-flash")
         .put("messages", messages)
-        .put("stream", true)
         .put("thinking", JSONObject().put("type", "disabled"))
-        .put("max_tokens", if (mode == "full") 900 else 300)
+        .put("max_tokens", if (mode == "full") 1800 else 700)
 
-    onProgress("Отправляю фото в AIJuJu. Ожидаю начало ответа…")
-    val result = apiStreamRequest(
+    onProgress("Отправляю фото напрямую в DeepSeek…")
+    val raw = apiRequest(
         url = "$API_BASE_URL/chat/completions",
         apiKey = apiKey,
+        method = "POST",
         body = body.toString(),
-        onChunk = { partial -> onAnswer(partial) }
-    ).trim()
-    if (result.isBlank()) throw IllegalStateException("Модель завершила запрос, но не прислала текстовый ответ. Проверь доступность vision-модели для своего API-ключа.")
+        readTimeoutMs = 120000
+    )
+    val root = JSONObject(raw)
+    val content = root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content")
+    val result = when (content) {
+        is String -> content.trim()
+        is JSONArray -> buildString {
+            for (i in 0 until content.length()) {
+                val item = content.optJSONObject(i) ?: continue
+                if (item.optString("type") == "text") append(item.optString("text"))
+            }
+        }.trim()
+        else -> ""
+    }
+    if (result.isBlank()) throw IllegalStateException("DeepSeek вернул пустой ответ. Проверь, что ключ активен и на аккаунте есть баланс.")
+    onAnswer(result)
     result
-}
-
-private suspend fun apiStreamRequest(
-    url: String, apiKey: String, body: String, onChunk: suspend (String) -> Unit
-): String = withContext(Dispatchers.IO) {
-    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        connectTimeout = 15000
-        readTimeout = 120000
-        doOutput = true
-        setRequestProperty("Authorization", "Bearer $apiKey")
-        setRequestProperty("Accept", "text/event-stream")
-        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-    }
-    try {
-        connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val errorText = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            val detail = runCatching {
-                val json = JSONObject(errorText)
-                json.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
-                    ?: json.optString("message").takeIf { it.isNotBlank() }
-                    ?: errorText.take(500)
-            }.getOrDefault(errorText.take(500))
-            val hint = when (code) {
-                401 -> "API-ключ отклонён (HTTP 401). Проверь ключ в настройках."
-                403 -> "AIJuJu запретил запрос (HTTP 403). Для ключа может быть недоступна выбранная модель."
-                404 -> "AI-маршрут или модель не найдены (HTTP 404)."
-                429 -> "Превышен лимит запросов или закончилась квота (HTTP 429)."
-                else -> "Ошибка AIJuJu: HTTP $code."
-            }
-            throw IllegalStateException("$hint\nОтвет сервера: $detail")
-        }
-        val output = StringBuilder()
-        val rawResponse = StringBuilder()
-        var receivedSse = false
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                rawResponse.append(line).append('\n')
-                if (!line.startsWith("data:")) continue
-                receivedSse = true
-                val payload = line.removePrefix("data:").trim()
-                if (payload.isEmpty() || payload == "[DONE]") continue
-                val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
-                val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.opt("content")
-                val part = when (delta) {
-                    is String -> delta
-                    is JSONArray -> buildString {
-                        for (i in 0 until delta.length()) {
-                            val item = delta.optJSONObject(i) ?: continue
-                            if (item.optString("type") == "text") append(item.optString("text"))
-                        }
-                    }
-                    else -> ""
-                }
-                if (part.isNotEmpty()) {
-                    output.append(part)
-                    onChunk(output.toString())
-                }
-            }
-        }
-        if (!receivedSse) {
-            val root = runCatching { JSONObject(rawResponse.toString()) }.getOrNull()
-                ?: throw IllegalStateException("AIJuJu вернул ответ в неизвестном формате.")
-            val content = root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content")
-            val plain = when (content) {
-                is String -> content
-                is JSONArray -> buildString {
-                    for (i in 0 until content.length()) {
-                        val item = content.optJSONObject(i) ?: continue
-                        if (item.optString("type") == "text") append(item.optString("text"))
-                    }
-                }
-                else -> ""
-            }.trim()
-            if (plain.isNotEmpty()) onChunk(plain)
-            return@withContext plain
-        }
-        output.toString()
-    } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("AIJuJu не присылал новые данные 120 секунд. Уже полученный текст сохранён. Проверь доступность vision-модели кнопкой «Проверить API» в настройках.", error)
-    } finally {
-        connection.disconnect()
-    }
 }
 
 private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 45000): String {
@@ -497,7 +375,7 @@ private fun apiRequest(url: String, apiKey: String, method: String, body: String
         }
         return responseText
     } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("AIJuJu не ответил за 45 секунд. Запрос остановлен, чтобы приложение не зависало бесконечно. Попробуй отправить одно фото меньшего размера или повторить позже.", error)
+        throw IllegalStateException("DeepSeek не ответил за 120 секунд. Проверь соединение и повтори запрос позже.", error)
     } finally {
         connection.disconnect()
     }
