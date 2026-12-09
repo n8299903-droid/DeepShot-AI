@@ -42,10 +42,17 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.SocketTimeoutException
-import java.net.URL
+import java.net.InetAddress
 import java.net.UnknownHostException
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.dnsoverhttps.DnsOverHttps
+import java.util.concurrent.TimeUnit
 
 private val Graphite = Color(0xFF17191C)
 private val Panel = Color(0xFF24282D)
@@ -342,52 +349,114 @@ private suspend fun analyzePhotos(
     result
 }
 
+private val deepSeekHttpClient: OkHttpClient by lazy {
+    val bootstrapClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    val cloudflareDns = DnsOverHttps.Builder()
+        .client(bootstrapClient)
+        .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
+        .bootstrapDnsHosts(
+            InetAddress.getByName("1.1.1.1"),
+            InetAddress.getByName("1.0.0.1")
+        )
+        .build()
+
+    val googleDns = DnsOverHttps.Builder()
+        .client(bootstrapClient)
+        .url("https://dns.google/dns-query".toHttpUrl())
+        .bootstrapDnsHosts(
+            InetAddress.getByName("8.8.8.8"),
+            InetAddress.getByName("8.8.4.4")
+        )
+        .build()
+
+    val automaticDns = Dns { hostname ->
+        try {
+            Dns.SYSTEM.lookup(hostname)
+        } catch (systemError: UnknownHostException) {
+            try {
+                cloudflareDns.lookup(hostname)
+            } catch (cloudflareError: Exception) {
+                try {
+                    googleDns.lookup(hostname)
+                } catch (googleError: Exception) {
+                    systemError.addSuppressed(cloudflareError)
+                    systemError.addSuppressed(googleError)
+                    throw systemError
+                }
+            }
+        }
+    }
+
+    OkHttpClient.Builder()
+        .dns(automaticDns)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(150, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+}
+
 private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 45000): String {
     val cleanApiKey = normalizeDeepSeekApiKey(apiKey)
     require(cleanApiKey.isNotBlank()) { "Сначала добавь API-ключ в настройках." }
-    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-        requestMethod = method
-        connectTimeout = 10000
-        readTimeout = readTimeoutMs
-        setRequestProperty("Authorization", "Bearer $cleanApiKey")
-        setRequestProperty("Accept", "application/json")
-        if (body != null) {
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        }
+
+    val requestBuilder = Request.Builder()
+        .url(url)
+        .header("Authorization", "Bearer $cleanApiKey")
+        .header("Accept", "application/json")
+
+    if (body != null) {
+        requestBuilder.method(
+            method,
+            body.toRequestBody("application/json; charset=utf-8".toMediaType())
+        )
+    } else {
+        requestBuilder.method(method, null)
     }
+
     try {
-        if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        if (code !in 200..299) {
-            val detail = runCatching {
-                val json = JSONObject(responseText)
-                json.optJSONObject("error")?.optString("message")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: json.optString("message").takeIf { it.isNotBlank() }
-                    ?: responseText.take(500)
-            }.getOrDefault(responseText.take(500))
-            val hint = when (code) {
-                401 -> "Ключ отклонён сервером (HTTP 401). Проверь API-ключ."
-                403 -> "Сервер запретил запрос (HTTP 403). Модель может быть не включена для ключа или недоступна на аккаунте."
-                404 -> "API-маршрут или модель не найдены (HTTP 404)."
-                429 -> "Превышен лимит запросов или квота (HTTP 429)."
-                else -> "Ошибка API: HTTP $code."
+        deepSeekHttpClient.newBuilder()
+            .readTimeout(readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout((readTimeoutMs + 30000L), TimeUnit.MILLISECONDS)
+            .build()
+            .newCall(requestBuilder.build())
+            .execute()
+            .use { response ->
+                val responseText = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val detail = runCatching {
+                        val json = JSONObject(responseText)
+                        json.optJSONObject("error")?.optString("message")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: json.optString("message").takeIf { it.isNotBlank() }
+                            ?: responseText.take(500)
+                    }.getOrDefault(responseText.take(500))
+                    val hint = when (response.code) {
+                        401 -> "Ключ отклонён сервером (HTTP 401). Проверь API-ключ."
+                        403 -> "Сервер запретил запрос (HTTP 403). Модель может быть не включена для ключа или недоступна на аккаунте."
+                        404 -> "API-маршрут или модель не найдены (HTTP 404)."
+                        429 -> "Превышен лимит запросов или квота (HTTP 429)."
+                        else -> "Ошибка API: HTTP ${response.code}."
+                    }
+                    throw IllegalStateException("$hint\\nОтвет сервера: $detail")
+                }
+                return responseText
             }
-            throw IllegalStateException("$hint\nОтвет сервера: $detail")
-        }
-        return responseText
     } catch (error: UnknownHostException) {
         throw IllegalStateException(
-            "Не удаётся найти сервер api.deepseek.com (ошибка DNS). Запрос не дошёл до DeepSeek, API-ключ здесь ни при чём. Проверь интернет, отключи/переключи частный DNS в настройках Android (Настройки → Сеть и интернет → Частный DNS → Автоматически), попробуй другую сеть или VPN, затем повтори запрос.",
+            "Не удалось автоматически найти сервер DeepSeek даже через резервные DNS Cloudflare и Google. Проверь доступность интернета или повтори попытку позже.",
             error
         )
-    } catch (error: SocketTimeoutException) {
-        throw IllegalStateException("DeepSeek не ответил за 120 секунд. Проверь соединение и повтори запрос позже.", error)
-    } finally {
-        connection.disconnect()
+    } catch (error: java.io.IOException) {
+        throw IllegalStateException(
+            "Не удалось связаться с DeepSeek: ${error.localizedMessage ?: "сетевая ошибка"}. Приложение уже попробовало системный DNS и резервные защищённые DNS.",
+            error
+        )
     }
 }
 
