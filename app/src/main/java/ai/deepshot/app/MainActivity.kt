@@ -77,7 +77,7 @@ private fun DeepShotApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var apiKey by remember {
-        mutableStateOf(runCatching { securePreferences(context).getString("api_key", "").orEmpty() }.getOrDefault(""))
+        mutableStateOf(runCatching { normalizeDeepSeekApiKey(securePreferences(context).getString("api_key", "").orEmpty()) }.getOrDefault(""))
     }
     var keyVisible by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Добавь фотографии, чтобы начать") }
@@ -239,7 +239,7 @@ private fun DeepShotApp() {
                     Text("Вставь API-ключ. Адрес сервера и выбор модели приложение настроит автоматически.", color = Muted, style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = apiKey,
-                        onValueChange = { apiKey = it.trim() },
+                        onValueChange = { apiKey = normalizeDeepSeekApiKey(it) },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("API-ключ") },
                         placeholder = { Text("Вставь API-ключ") },
@@ -263,8 +263,10 @@ private fun DeepShotApp() {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    runCatching { securePreferences(context).edit().putString("api_key", apiKey.trim()).apply() }
-                        .onSuccess { status = if (apiKey.isBlank()) "API-ключ удалён." else "API-ключ сохранён на устройстве." }
+                    runCatching {
+                        apiKey = normalizeDeepSeekApiKey(apiKey)
+                        securePreferences(context).edit().putString("api_key", apiKey).apply()
+                    }.onSuccess { status = if (apiKey.isBlank()) "API-ключ удалён." else "API-ключ сохранён на устройстве." }
                         .onFailure { status = "Не удалось безопасно сохранить ключ. Попробуй ещё раз." }
                     showSettings = false
                 }) { Text("Сохранить", color = Amber) }
@@ -340,11 +342,13 @@ private suspend fun analyzePhotos(
 }
 
 private fun apiRequest(url: String, apiKey: String, method: String, body: String? = null, readTimeoutMs: Int = 45000): String {
+    val cleanApiKey = normalizeDeepSeekApiKey(apiKey)
+    require(cleanApiKey.isNotBlank()) { "Сначала добавь API-ключ в настройках." }
     val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = method
         connectTimeout = 10000
         readTimeout = readTimeoutMs
-        setRequestProperty("Authorization", "Bearer $apiKey")
+        setRequestProperty("Authorization", "Bearer $cleanApiKey")
         setRequestProperty("Accept", "application/json")
         if (body != null) {
             doOutput = true
@@ -411,6 +415,28 @@ private fun RowScope.ModeButton(label: String, value: String, selected: String, 
         colors = ButtonDefaults.buttonColors(containerColor = if (active) Amber else Panel, contentColor = if (active) Graphite else SoftWhite),
         shape = RoundedCornerShape(12.dp)
     ) { Text(label, fontWeight = FontWeight.SemiBold) }
+}
+
+private fun normalizeDeepSeekApiKey(raw: String): String {
+    var key = raw
+        .replace("\uFEFF", "")
+        .replace("\u200B", "")
+        .replace("\u200C", "")
+        .replace("\u200D", "")
+        .replace("\u2060", "")
+        .trim()
+        .removeSurrounding("\"")
+        .removeSurrounding("'")
+        .trim()
+
+    if (key.startsWith("Authorization:", ignoreCase = true)) {
+        key = key.substringAfter(":").trim()
+    }
+    if (key.startsWith("Bearer ", ignoreCase = true)) {
+        key = key.substringAfter(" ").trim()
+    }
+    // API keys do not contain whitespace; remove line breaks/spaces accidentally copied with the key.
+    return key.filterNot { it.isWhitespace() || it == '\uFEFF' || it == '\u200B' }
 }
 
 private fun securePreferences(context: Context) =
